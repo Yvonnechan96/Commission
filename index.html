@@ -1,0 +1,771 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>保單佣金管理台 · v6（MP/TP/EP + 上下線雙渠道 + 匯率分離 + Excel模版/匯入匯出）</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <style>
+    :root { --field-min: 170px; }
+    .field { min-width: var(--field-min); }
+    .field input, .field select, .field textarea { font-size: 15px !important; line-height: 1.2; height: 36px; padding: 8px 12px; }
+    .kv { padding: 8px; }
+    .pill { padding: 2px 8px; border-radius: 9999px; background: #f3f4f6; font-size: 12px; }
+  </style>
+</head>
+<body class="min-h-screen bg-gradient-to-b from-gray-50 to-white">
+  <div id="root"></div>
+
+  <!-- React & Babel（CDN 直接跑） -->
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useEffect, useMemo, useState } = React;
+
+    // ===== 常量 =====
+    const CURRENCIES = ["HKD","USD","CNY","SGD"];
+    const REGIONS = ["SG","HK","BERMUDA"];
+
+    // ===== 工具 =====
+    const uuid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const fmt = n => Number.isFinite(+n) ? (+n).toLocaleString(undefined,{maximumFractionDigits:2}) : '-';
+
+    // ===== LocalStorage =====
+    const LS_KEY = 'commission-desk-v6-mp-tp-ep-upline-downline-fx';
+    const loadStore = () => {
+      try{
+        const raw = localStorage.getItem(LS_KEY);
+        if(!raw){ const seed = seedData(); localStorage.setItem(LS_KEY, JSON.stringify(seed)); return seed; }
+        return JSON.parse(raw);
+      }catch{ return seedData(); }
+    };
+    const saveStore = (store) => localStorage.setItem(LS_KEY, JSON.stringify(store));
+
+    // ===== 初始數據 =====
+    function seedData(){
+      const insurers = [ {id:uuid(), name:"AIA"}, {id:uuid(), name:"FWD"} ];
+      const channels = [ {id:uuid(), name:"GA"}, {id:uuid(), name:"TA"} ];
+      const products = [
+        { id: uuid(), name:"Generic Whole Life", insurerName:"FWD", defaultGRPct:85, note:"" },
+        { id: uuid(), name:"IUL Standard", insurerName:"AIA", defaultGRPct:88, note:"IUL 可分 TP/EP；ReferFee% 同口徑" },
+      ];
+      // 規則：以 上線渠道 名稱 + 地區 +（可選 產品名）為鍵；提供 首/續年 Banding%
+      const bandingRules = [
+        { id:uuid(), uplineChannelName:"GA", region:"HK", productName:"", firstYearBandingPct:95, renewalBandingPct:60, note:"GA/HK 總Banding" },
+        { id:uuid(), uplineChannelName:"TA", region:"HK", productName:"Generic Whole Life", firstYearBandingPct:80, renewalBandingPct:55, note:"TA/HK 對 Generic" },
+      ];
+      const policies = [
+        {
+          id: uuid(),
+          policyNo: "G684788230", // 真實保單號（手輸/導入）
+          currency: "HKD",        // 保單原幣
+          region: "HK",
+          insurerName: "AIA",
+          uplineChannelName: "GA",
+          downlineChannelName: "", // 沒下線可留空
+          productName: "IUL Standard",
+          clientName:"Chan T.", signDate:"2024-06-28",
+          notes:"示例：上下線差額 + 匯率分離",
+          schedules: [
+            // 每年可填不同匯率
+            { id:uuid(), yearNo:1, mp:10000, tp:6000, grPct:88, useAutoBanding:true, bandingPct:null, downlineBandingPct:80, specialAdjustPct:0, receiptFx:1, payoutFx:1, payoutCurrency:"HKD", snapshot:false },
+            { id:uuid(), yearNo:2, mp:9000,  tp:0,    grPct:85, useAutoBanding:true, bandingPct:null, downlineBandingPct:null, specialAdjustPct:0, receiptFx:1, payoutFx:1, payoutCurrency:"HKD", snapshot:false },
+          ]
+        }
+      ];
+      return { insurers, channels, products, bandingRules, policies };
+    }
+
+    // ===== 規則匹配 =====
+    function resolveBandingRule(store, uplineChannelName, region, productName){
+      const rules = (store.bandingRules||[]).filter(r=>
+        (r.uplineChannelName||'').toLowerCase()===(uplineChannelName||'').toLowerCase()
+        && r.region===region
+      );
+      return rules.find(r => (r.productName||'').toLowerCase()===(productName||'').toLowerCase())
+          || rules.find(r => !r.productName)
+          || null;
+    }
+
+    // ===== 計算（口徑落地）=====
+    function calcRow(store, policy, row){
+      // 產品 & 規則
+      const product = (store.products||[]).find(p => (p.name||'').toLowerCase()===(policy.productName||'').toLowerCase()) || { defaultGRPct: row.grPct||0 };
+      const rule = resolveBandingRule(store, policy.uplineChannelName, policy.region, policy.productName);
+
+      // 首/續年 Banding
+      const isFirst = row.yearNo===1;
+      const autoBandingPct = rule ? (isFirst ? (+rule.firstYearBandingPct||0) : (+rule.renewalBandingPct||0)) : 0;
+
+      // Banding% & GR%
+      const grPct = (row.grPct ?? product.defaultGRPct ?? 0);
+      const bandingPctRaw = (row.useAutoBanding!==false) ? autoBandingPct : (+row.bandingPct||0);
+      const bandingPct = Math.max(0, bandingPctRaw); // 總 Banding（上線差額用）
+      const referFeePctTotal = (grPct/100) * (bandingPct/100);
+
+      // MP/TP/EP
+      const mp = +row.mp || 0;
+      const tpRaw = +row.tp || 0;
+      const tp = Math.min(Math.max(tpRaw,0), mp); // TP ≤ MP
+      const ep = Math.max(mp - tp, 0);
+      const useSplit = tp > 0;
+
+      // Refer Fee（原幣）
+      const refTP = useSplit ? (tp * referFeePctTotal) : 0;
+      const refEP = useSplit ? (ep * referFeePctTotal) : 0;
+      const refTotal = useSplit ? (refTP + refEP) : (mp * referFeePctTotal);
+
+      // 公司應收（原幣）
+      const companyReceivableOrig = mp * (grPct/100);
+
+      // 上下線：下線由欄位提供，上線 = 總 - 下線（越界自動截斷）
+      const downlineInput = row.downlineBandingPct===''? null : (row.downlineBandingPct==null? null : +row.downlineBandingPct);
+      const downlineEff = (downlineInput==null) ? null : Math.min(Math.max(0, downlineInput), bandingPct);
+      const uplineEff = (downlineEff==null) ? null : Math.max(0, bandingPct - downlineEff);
+      const warnDownlineOver = (downlineInput!=null && downlineInput > bandingPct);
+
+      // 下/上 Refer Fee（原幣）
+      let downRefOrig=null, upRefOrig=null;
+      if(downlineEff!=null){
+        const downPct = (grPct/100) * (downlineEff/100);
+        const upPct   = (grPct/100) * (uplineEff/100);
+        if(useSplit){
+          downRefOrig = tp*downPct + ep*downPct;
+          upRefOrig   = tp*upPct   + ep*upPct;
+        }else{
+          downRefOrig = mp*downPct;
+          upRefOrig   = mp*upPct;
+        }
+      }
+
+      // 匯率（逐年）
+      const receiptFx = +row.receiptFx || 0;           // 原幣 -> 账面币
+      const payoutFx  = +row.payoutFx  || 0;           // 原幣 -> 渠道發幣
+      const payoutCurrency = row.payoutCurrency || policy.currency || '';
+
+      // Special 當年調整（原幣同縮放）
+      const adjFactor = row.specialAdjustPct ? (1 - (+row.specialAdjustPct/100)) : 1;
+
+      // —— 金額換算 —— //
+      // 公司應收（账面幣）= 原幣 × receiptFx
+      const companyRecvBook = companyReceivableOrig * receiptFx * adjFactor;
+
+      // 應付渠道（發幣）= 原幣 × payoutFx
+      const channelPayableOrig = refTotal * adjFactor;
+      const channelPayablePayout = channelPayableOrig * payoutFx;
+
+      // 下/上線（發幣）
+      const downPayPayout = downRefOrig==null ? null : (downRefOrig * adjFactor * payoutFx);
+      const upPayPayout   = upRefOrig==null   ? null : (upRefOrig   * adjFactor * payoutFx);
+
+      // 账面淨額（僅按收款匯率口徑衡量經濟淨入，提示不同幣別現金不可直接相減）
+      const bookNet = (companyReceivableOrig * receiptFx * adjFactor) - (channelPayableOrig * receiptFx * adjFactor);
+
+      return {
+        isFirst, product, rule,
+        mp, tp, ep, useSplit,
+        grPct, bandingPct, referFeePctTotal,
+        refTP, refEP, refTotal,      // 原幣 Refer Fee 明細
+        companyReceivableOrig,       // 原幣公司應收
+        receiptFx, payoutFx, payoutCurrency,
+        companyRecvBook,             // 账面幣 公司應收（調整後）
+        channelPayableOrig,          // 原幣 渠道應付（調整後）
+        channelPayablePayout,        // 發幣 渠道應付（調整後）
+        downlineInput, downlineEff, uplineEff, warnDownlineOver,
+        downPayPayout, upPayPayout,  // 發幣 下/上線（調整後）
+        bookNet                      // 账面口徑淨入
+      };
+    }
+
+    // ===== 通用輸入組件 =====
+    const TextInput = ({label, value, onChange, placeholder, type='text'}) => (
+      <label className="flex flex-col gap-1 text-sm field">
+        <span className="text-gray-600">{label}</span>
+        <input type={type} value={value ?? ''} onChange={e=>onChange(e.target.value)} placeholder={placeholder}
+          className="border rounded-xl focus:outline-none focus:ring w-full" />
+      </label>
+    );
+    const NumberInput = ({label, value, onChange, step=0.01}) => (
+      <label className="flex flex-col gap-1 text-sm field">
+        <span className="text-gray-600">{label}</span>
+        <input type="number" step={step} value={value ?? ''} onChange={e=>onChange(e.target.value===''? '' : +e.target.value)}
+          className="border rounded-xl focus:outline-none focus:ring w-full text-right" />
+      </label>
+    );
+    const SelectInput = ({label, value, onChange, options}) => (
+      <label className="flex flex-col gap-1 text-sm field">
+        <span className="text-gray-600">{label}</span>
+        <select value={value??''} onChange={e=>onChange(e.target.value)} className="border rounded-xl focus:outline-none focus:ring w-full">
+          <option value="">— 請選擇 —</option>
+          {options.map(o => <option key={o} value={o}>{o}</option>)}
+        </select>
+      </label>
+    );
+    const Pill = ({children}) => <span className="pill">{children}</span>;
+
+    // ===== 主檔：保司/渠道/產品（簡易維護）=====
+    function InsurerPanel({store,setStore}){
+      const add=()=>{ const r={id:uuid(), name:"New Insurer"}; const next={...store, insurers:[r,...(store.insurers||[])]}; setStore(next); saveStore(next); };
+      const upd=(id,patch)=>{ const next={...store, insurers:store.insurers.map(x=>x.id===id? {...x,...patch}:x)}; setStore(next); saveStore(next); };
+      const del=(id)=>{ if(!confirm('刪除此保險公司？')) return; const next={...store, insurers:store.insurers.filter(x=>x.id!==id)}; setStore(next); saveStore(next); };
+      return (
+        <div className="border rounded-2xl p-4 bg-white">
+          <div className="flex items-center justify-between mb-2">
+            <div className="font-semibold">保險公司主檔</div>
+            <button onClick={add} className="px-3 py-2 rounded-xl bg-black text-white text-xs">+ 新增</button>
+          </div>
+          <div className="max-h-[24vh] overflow-auto divide-y">
+            {(store.insurers||[]).map(r=>(
+              <div key={r.id} className="grid grid-cols-12 gap-2 items-center py-2 text-sm">
+                <TextInput label="名稱" value={r.name} onChange={v=>upd(r.id,{name:v})}/>
+                <div className="col-span-8"></div>
+                <button onClick={()=>del(r.id)} className="text-red-600 text-xs underline">刪除</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    function ChannelPanel({store,setStore}){
+      const add=()=>{ const c={ id:uuid(), name:"New Channel", note:"" }; const next={...store, channels:[c,...(store.channels||[])]}; setStore(next); saveStore(next); };
+      const upd=(id,patch)=>{ const next={...store, channels:store.channels.map(x=>x.id===id? {...x,...patch}:x)}; setStore(next); saveStore(next); };
+      const del=(id)=>{ if(!confirm('刪除此渠道？')) return; const next={...store, channels:store.channels.filter(x=>x.id!==id)}; setStore(next); saveStore(next); };
+      return (
+        <div className="border rounded-2xl p-4 bg-white">
+          <div className="flex items-center justify-between mb-2">
+            <div className="font-semibold">渠道主檔</div>
+            <button onClick={add} className="px-3 py-2 rounded-xl bg-black text-white text-xs">+ 新增渠道</button>
+          </div>
+          <div className="max-h-[24vh] overflow-auto divide-y">
+            {(store.channels||[]).map(c=>(
+              <div key={c.id} className="grid grid-cols-12 gap-2 items-center py-2 text-sm">
+                <TextInput label="名稱" value={c.name} onChange={v=>upd(c.id,{name:v})}/>
+                <TextInput label="備註" value={c.note} onChange={v=>upd(c.id,{note:v})}/>
+                <div className="col-span-7"></div>
+                <button onClick={()=>del(c.id)} className="text-red-600 text-xs underline">刪除</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    function ProductsPanel({store,setStore}){
+      const add=()=>{ const p={ id:uuid(), name:"New Product", insurerName:(store.insurers?.[0]?.name||""), defaultGRPct:85, note:"" }; const next={...store, products:[p,...(store.products||[])]}; setStore(next); saveStore(next); };
+      const upd=(id,patch)=>{ const next={...store, products:store.products.map(x=>x.id===id? {...x,...patch}:x)}; setStore(next); saveStore(next); };
+      const del=(id)=>{ if(!confirm('刪除此產品？')) return; const next={...store, products:store.products.filter(x=>x.id!==id)}; setStore(next); saveStore(next); };
+      return (
+        <div className="border rounded-2xl p-4 bg-white">
+          <div className="flex items-center justify-between mb-2">
+            <div className="font-semibold">產品主檔</div>
+            <button onClick={add} className="px-3 py-2 rounded-xl bg-black text-white text-xs">+ 新增產品</button>
+          </div>
+          <div className="max-h-[34vh] overflow-auto divide-y">
+            {(store.products||[]).map(p=>(
+              <div key={p.id} className="grid grid-cols-12 gap-2 items-center py-2 text-sm">
+                <TextInput label="名稱" value={p.name} onChange={v=>upd(p.id,{name:v})}/>
+                <TextInput label="保險公司" value={p.insurerName||''} onChange={v=>upd(p.id,{insurerName:v})}/>
+                <NumberInput label="默認 GR%" value={p.defaultGRPct} onChange={v=>upd(p.id,{defaultGRPct:v})}/>
+                <TextInput label="備註" value={p.note||''} onChange={v=>upd(p.id,{note:v})}/>
+                <div className="col-span-6"></div>
+                <button onClick={()=>del(p.id)} className="text-red-600 text-xs underline">刪除</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    // ===== 規則：首/續年 Banding（以 上線渠道 為鍵）=====
+    function BandingPanel({store,setStore}){
+      const add=()=>{ const r={ id:uuid(), uplineChannelName:"", region:"", productName:"", firstYearBandingPct:0, renewalBandingPct:0, note:"" }; const next={...store, bandingRules:[r,...(store.bandingRules||[])]}; setStore(next); saveStore(next); };
+      const upd=(id,patch)=>{ const next={...store, bandingRules:store.bandingRules.map(x=>x.id===id? {...x,...patch}:x)}; setStore(next); saveStore(next); };
+      const del=(id)=>{ if(!confirm('刪除此規則？')) return; const next={...store, bandingRules:store.bandingRules.filter(x=>x.id!==id)}; setStore(next); saveStore(next); };
+      return (
+        <div className="border rounded-2xl p-4 bg-white">
+          <div className="flex items-center justify-between mb-2">
+            <div className="font-semibold">Banding 規則（首/續年）— 鍵：上線渠道 × 地區 ×（可選產品）</div>
+            <button onClick={add} className="px-3 py-2 rounded-xl bg-black text-white text-xs">+ 新增規則</button>
+          </div>
+          <div className="max-h-[40vh] overflow-auto divide-y">
+            {(store.bandingRules||[]).map(r=>(
+              <div key={r.id} className="grid grid-cols-12 gap-2 items-center py-2 text-sm">
+                <TextInput label="上線渠道" value={r.uplineChannelName} onChange={v=>upd(r.id,{uplineChannelName:v})}/>
+                <SelectInput label="地區" value={r.region} onChange={v=>upd(r.id,{region:v})} options={REGIONS}/>
+                <TextInput label="產品（可空=通用）" value={r.productName||''} onChange={v=>upd(r.id,{productName:v})}/>
+                <NumberInput label="首年 Banding %" value={r.firstYearBandingPct} onChange={v=>upd(r.id,{firstYearBandingPct:v})}/>
+                <NumberInput label="續年 Banding %" value={r.renewalBandingPct} onChange={v=>upd(r.id,{renewalBandingPct:v})}/>
+                <TextInput label="備註" value={r.note||''} onChange={v=>upd(r.id,{note:v})}/>
+                <div className="col-span-3"><button onClick={()=>del(r.id)} className="text-red-600 text-xs underline">刪除</button></div>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    // ===== 年度行 =====
+    function YearRow({store, policy, row, onChange, onRemove}){
+      const c = React.useMemo(()=>calcRow(store, policy, row), [store, policy, row]);
+
+      return (
+        <div className="grid grid-cols-12 gap-3 items-end border-b py-3">
+          <NumberInput label="年度" value={row.yearNo} onChange={v=>onChange({...row, yearNo:v})} step={1}/>
+          <NumberInput label="MP（原幣）" value={row.mp} onChange={v=>onChange({...row, mp:v})}/>
+          <NumberInput label="TP（原幣，可空）" value={row.tp} onChange={v=>onChange({...row, tp:v})}/>
+          <NumberInput label="GR%" value={row.grPct} onChange={v=>onChange({...row, grPct:v})}/>
+
+          <label className="flex flex-col gap-1 text-sm field">
+            <span className="text-gray-600">Banding來源</span>
+            <select value={row.useAutoBanding!==false? 'auto':'manual'} onChange={e=>onChange({...row, useAutoBanding: e.target.value==='auto'})} className="border rounded-xl">
+              <option value="auto">規則庫（{c.isFirst? '首年':'續年'} {c.rule? (c.isFirst? c.rule.firstYearBandingPct: c.rule.renewalBandingPct):0}%）</option>
+              <option value="manual">手動覆寫</option>
+            </select>
+          </label>
+          <NumberInput label="總 Banding%（若手動）" value={row.bandingPct} onChange={v=>onChange({...row, bandingPct:v})}/>
+          <NumberInput label="下線 Banding%（可空）" value={row.downlineBandingPct} onChange={v=>onChange({...row, downlineBandingPct:v})}/>
+
+          <NumberInput label="收款匯率（原→帳面）" value={row.receiptFx} onChange={v=>onChange({...row, receiptFx:v})}/>
+          <NumberInput label="付款匯率（原→發幣）" value={row.payoutFx} onChange={v=>onChange({...row, payoutFx:v})}/>
+          <SelectInput label="發放幣別" value={row.payoutCurrency||policy.currency} onChange={v=>onChange({...row, payoutCurrency:v})} options={CURRENCIES}/>
+
+          <NumberInput label="Special 調整%（同減收付）" value={row.specialAdjustPct} onChange={v=>onChange({...row, specialAdjustPct:v})}/>
+
+          <label className="flex items-center gap-2 text-xs kv">
+            <input type="checkbox" checked={!!row.snapshot} onChange={(e)=>{
+              if(e.target.checked){
+                onChange({...row, snapshot:true, snapAt:new Date().toISOString()});
+              }else{
+                onChange({...row, snapshot:false, snapAt:undefined});
+              }
+            }} />
+            <span>鎖定歷史（快照）</span>
+          </label>
+
+          <div className="col-span-12 grid grid-cols-6 gap-2 text-xs mt-2">
+            <div className="flex flex-col">
+              <span className="text-gray-500">ReferFee%（GR×Banding）</span>
+              <span className="font-semibold text-base">{(c.referFeePctTotal*100).toFixed(2)}%</span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-gray-500">Refer Fee 原幣（調整後）</span>
+              <span className="font-semibold text-base">{fmt(c.channelPayableOrig)}</span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-gray-500">應付渠道（發幣，調整後）</span>
+              <span className="font-semibold text-base">{fmt(c.channelPayablePayout)} {policy ? (row.payoutCurrency||policy.currency||'') : ''}</span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-gray-500">公司應收（帳面幣，調整後）</span>
+              <span className="font-semibold text-base">{fmt(c.companyRecvBook)}</span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-gray-500">帳面口徑淨入（收款匯率）</span>
+              <span className="font-semibold text-base">{fmt(c.bookNet)}</span>
+            </div>
+            <div className="flex flex-col">
+              <span className="text-gray-500">下/上線發幣（調整後）</span>
+              <span className="font-semibold text-base">
+                {c.downPayPayout==null?'-':fmt(c.downPayPayout)} / {c.upPayPayout==null?'-':fmt(c.upPayPayout)} {row.payoutCurrency||policy.currency||''}
+              </span>
+            </div>
+
+            {c.warnDownlineOver && (
+              <div className="col-span-6 text-red-600 mt-1">
+                下線 Banding%（{(c.downlineInput||0).toFixed(2)}%）大於總 Banding%（{c.bandingPct.toFixed(2)}%），已自動截斷為 {c.downlineEff.toFixed(2)}%。
+              </div>
+            )}
+          </div>
+
+          <button onClick={onRemove} className="text-red-600 text-xs underline mt-2">刪除</button>
+        </div>
+      );
+    }
+
+    // ===== 保單卡片 =====
+    function PolicyCard({store,setStore,policy,onSave,onDelete}){
+      const [p,setP] = useState(policy);
+      useEffect(()=>setP(policy), [policy?.id]);
+
+      const totals = useMemo(()=>{
+        const acc = { mp:0, recvBook:0, payPayout:0, bookNet:0 };
+        (p.schedules||[]).forEach(y=>{
+          const c = calcRow(store, p, y);
+          acc.mp += y.mp||0;
+          acc.recvBook += c.companyRecvBook;
+          acc.payPayout += c.channelPayablePayout;
+          acc.bookNet += c.bookNet;
+        });
+        return acc;
+      },[store,p]);
+
+      const addYear = () => {
+        const prod = (store.products||[]).find(x=>(x.name||'').toLowerCase()===(p.productName||'').toLowerCase());
+        const nextRow = {
+          id:uuid(), yearNo:(p.schedules.slice(-1)[0]?.yearNo||0)+1,
+          mp:0, tp:0, grPct: prod?.defaultGRPct??0, useAutoBanding:true, bandingPct:null,
+          downlineBandingPct:null, specialAdjustPct:0,
+          receiptFx:1, payoutFx:1, payoutCurrency:p.currency||'',
+          snapshot:false
+        };
+        setP({...p, schedules:[...p.schedules, nextRow]});
+      };
+      const updateYear = (id, patch) => setP({...p, schedules: p.schedules.map(y=> y.id===id? patch : y)});
+      const removeYear = (id) => setP({...p, schedules: p.schedules.filter(y=> y.id!==id)});
+
+      const save = () => {
+        if(!p.policyNo || !p.policyNo.trim()){ alert("保單號為必填"); return; }
+        // 以 policyNo 作唯一鍵：存在則覆蓋
+        const existed = (store.policies||[]).find(x=>(x.policyNo||'').toLowerCase()===p.policyNo.toLowerCase() && x.id!==p.id);
+        let next = {...store};
+        if(existed){
+          if(!confirm(`保單號已存在：${existed.policyNo}，將覆蓋原數據，確認？`)) return;
+          next.policies = store.policies.map(x=> x.id===existed.id? {...p, id:existed.id} : x);
+        }else{
+          next.policies = store.policies.map(x=> x.id===p.id? p : x);
+        }
+        setStore(next); saveStore(next); alert("已保存");
+      };
+
+      return (
+        <div className="border rounded-2xl p-5 shadow-sm bg-white">
+          <div className="flex items-center justify-between">
+            <div className="flex flex-wrap gap-2 items-center">
+              <h2 className="text-lg font-semibold">{p.policyNo || '（未填保單號）'}</h2>
+              <Pill>{p.currency||'-'}</Pill>
+              <Pill>{p.uplineChannelName||'-'} / {(p.downlineChannelName||'—')}</Pill>
+              <Pill>產品：{p.productName||'-'}</Pill>
+              <Pill>保司：{p.insurerName||'-'}</Pill>
+              <Pill>地區：{p.region||'-'}</Pill>
+            </div>
+            <div className="flex gap-2">
+              <button onClick={save} className="px-3 py-2 rounded-xl bg-black text-white text-sm">儲存</button>
+              <button onClick={()=>onDelete(p.id)} className="px-3 py-2 rounded-xl bg-red-50 text-red-600 text-sm">刪除保單</button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-4">
+            <TextInput label="保單號（必填）" value={p.policyNo||''} onChange={v=>setP({...p, policyNo:v})}/>
+            <TextInput label="保險公司" value={p.insurerName||''} onChange={v=>setP({...p, insurerName:v})}/>
+            <TextInput label="客戶" value={p.clientName||''} onChange={v=>setP({...p, clientName:v})}/>
+            <label className="flex flex-col gap-1 text-sm field">
+              <span className="text-gray-600">簽約日</span>
+              <input type="date" value={p.signDate||''} onChange={e=>setP({...p, signDate:e.target.value})} className="border rounded-xl"/>
+            </label>
+            <SelectInput label="原幣（保單幣別）" value={p.currency||''} onChange={v=>setP({...p, currency:v})} options={CURRENCIES}/>
+            <TextInput label="上線渠道（名稱）" value={p.uplineChannelName||''} onChange={v=>setP({...p, uplineChannelName:v})}/>
+            <TextInput label="下線渠道（名稱，可空）" value={p.downlineChannelName||''} onChange={v=>setP({...p, downlineChannelName:v})}/>
+            <SelectInput label="地區" value={p.region||''} onChange={v=>setP({...p, region:v})} options={REGIONS}/>
+            <TextInput label="產品（名稱）" value={p.productName||''} onChange={v=>setP({...p, productName:v})}/>
+            <TextInput label="備註" value={p.notes||''} onChange={v=>setP({...p, notes:v})}/>
+          </div>
+
+          <div className="mt-6">
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="font-semibold">年度維度</h3>
+              <button onClick={addYear} className="text-sm underline">+ 新增年度</button>
+            </div>
+            <div className="border rounded-xl p-3 overflow-auto">
+              {(p.schedules||[]).sort((a,b)=>a.yearNo-b.yearNo).map(row => (
+                <YearRow key={row.id} store={store} policy={p} row={row} onChange={r=>updateYear(row.id, r)} onRemove={()=>removeYear(row.id)} />
+              ))}
+            </div>
+
+            <div className="grid grid-cols-4 gap-3 text-sm mt-4">
+              <div className="bg-gray-50 rounded-xl p-3">
+                <div className="text-gray-500">MP 合計（原幣）</div>
+                <div className="text-lg font-semibold">{fmt(totals.mp)} {p.currency||''}</div>
+              </div>
+              <div className="bg-gray-50 rounded-xl p-3">
+                <div className="text-gray-500">公司應收（帳面幣，調整後合計）</div>
+                <div className="text-lg font-semibold">{fmt(totals.recvBook)}</div>
+              </div>
+              <div className="bg-gray-50 rounded-xl p-3">
+                <div className="text-gray-500">應付渠道（發幣，調整後合計）</div>
+                <div className="text-lg font-semibold">{fmt(totals.payPayout)}</div>
+              </div>
+              <div className="bg-gray-50 rounded-xl p-3">
+                <div className="text-gray-500">帳面口徑淨入（收款匯率）</div>
+                <div className="text-lg font-semibold">{fmt(totals.bookNet)}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // ===== Excel 匯入匯出 + 模板 =====
+    function exportExcel(store){
+      const wb = XLSX.utils.book_new();
+      const addSheet = (name, rows, header) => {
+        const ws = XLSX.utils.json_to_sheet(rows, {header});
+        XLSX.utils.book_append_sheet(wb, ws, name);
+      };
+
+      addSheet("Insurers", store.insurers||[], ["id","name"]);
+      addSheet("Channels", store.channels||[], ["id","name","note"]);
+      addSheet("Products", (store.products||[]).map(p=>({
+        id:p.id, name:p.name, insurerName:p.insurerName||"", defaultGRPct:p.defaultGRPct||0, note:p.note||""
+      })), ["id","name","insurerName","defaultGRPct","note"]);
+      addSheet("BandingRules", (store.bandingRules||[]).map(r=>({
+        id:r.id, uplineChannelName:r.uplineChannelName||"", region:r.region||"", productName:r.productName||"",
+        firstYearBandingPct:r.firstYearBandingPct||0, renewalBandingPct:r.renewalBandingPct||0, note:r.note||""
+      })), ["id","uplineChannelName","region","productName","firstYearBandingPct","renewalBandingPct","note"]);
+
+      addSheet("Policies", (store.policies||[]).map(p=>({
+        id:p.id, policyNo:p.policyNo, currency:p.currency, region:p.region,
+        insurerName:p.insurerName||"", uplineChannelName:p.uplineChannelName||"", downlineChannelName:p.downlineChannelName||"",
+        productName:p.productName||"", clientName:p.clientName||"", signDate:p.signDate||"", notes:p.notes||""
+      })), ["id","policyNo","currency","region","insurerName","uplineChannelName","downlineChannelName","productName","clientName","signDate","notes"]);
+
+      const sched=[];
+      (store.policies||[]).forEach(p=>{
+        (p.schedules||[]).forEach(s=>{
+          sched.push({
+            policyId:p.id, scheduleId:s.id, yearNo:s.yearNo, mp:s.mp, tp:s.tp, grPct:s.grPct,
+            useAutoBanding:s.useAutoBanding, bandingPct:s.bandingPct,
+            downlineBandingPct:s.downlineBandingPct, specialAdjustPct:s.specialAdjustPct,
+            receiptFx:s.receiptFx, payoutFx:s.payoutFx, payoutCurrency:s.payoutCurrency,
+            snapshot:s.snapshot||false, snapAt:s.snapAt||""
+          });
+        });
+      });
+      addSheet("PolicySchedules", sched,
+        ["policyId","scheduleId","yearNo","mp","tp","grPct","useAutoBanding","bandingPct",
+         "downlineBandingPct","specialAdjustPct","receiptFx","payoutFx","payoutCurrency","snapshot","snapAt"]);
+
+      XLSX.writeFile(wb, "commission-store.xlsx");
+    }
+
+    function exportExcelTemplate(){
+      const wb = XLSX.utils.book_new();
+      const readme = [
+        ["Commission Desk Excel Template（可直接導入網頁）"],
+        [""],
+        ["填寫規則："],
+        ["1) policyNo 為業務真實保單號（必填），系統不會自造。"],
+        ["2) 百分比一律填數字，如 88 表示 88%。"],
+        ["3) IUL：EP = max(MP-TP, 0)；若 TP>MP 自動封頂為 MP。"],
+        ["4) 上下線：總Banding 以 上線渠道 規則為準；上線=總−下線；若下線>總則自動截為總。"],
+        ["5) 匯率：receiptFx（原→帳面）、payoutFx（原→發幣），逐年可不同；payoutCurrency 為發放幣別。"],
+        ["6) 帳面淨入以 收款匯率 衡量；不同發幣現金不可直接相減。"],
+        [""],
+        ["表頭說明："],
+        ["Insurers：name(必填)"],
+        ["Channels：name(必填), note(可選)"],
+        ["Products：name(必填), insurerName(建議), defaultGRPct(建議), note(可選)"],
+        ["BandingRules：uplineChannelName(必填), region(SG/HK/BERMUDA), productName(可空=通用), firstYearBandingPct, renewalBandingPct"],
+        ["Policies：policyNo(必填), currency(HKD/USD/CNY/SGD), region, insurerName, uplineChannelName, downlineChannelName(可空), productName, clientName, signDate(YYYY-MM-DD), notes"],
+        ["PolicySchedules：policyId(可空), scheduleId(可空), yearNo, mp, tp, grPct, useAutoBanding(true/false), bandingPct(可空), downlineBandingPct(可空), specialAdjustPct(可空), receiptFx, payoutFx, payoutCurrency, snapshot(true/false), snapAt(可空)"],
+      ];
+      const wsReadme = XLSX.utils.aoa_to_sheet(readme);
+      XLSX.utils.book_append_sheet(wb, wsReadme, "README");
+
+      const header = (name, cols) => {
+        const ws = XLSX.utils.aoa_to_sheet([cols]);
+        XLSX.utils.book_append_sheet(wb, ws, name);
+      };
+      header("Insurers", ["id","name"]);
+      header("Channels", ["id","name","note"]);
+      header("Products", ["id","name","insurerName","defaultGRPct","note"]);
+      header("BandingRules", ["id","uplineChannelName","region","productName","firstYearBandingPct","renewalBandingPct","note"]);
+      header("Policies", ["id","policyNo","currency","region","insurerName","uplineChannelName","downlineChannelName","productName","clientName","signDate","notes"]);
+      header("PolicySchedules", ["policyId","scheduleId","yearNo","mp","tp","grPct","useAutoBanding","bandingPct","downlineBandingPct","specialAdjustPct","receiptFx","payoutFx","payoutCurrency","snapshot","snapAt"]);
+      XLSX.writeFile(wb, "commission-template.xlsx");
+    }
+
+    function importExcel(file, setStore){
+      const reader = new FileReader();
+      reader.onload = (e)=>{
+        const data = new Uint8Array(e.target.result);
+        const wb = XLSX.read(data, {type:'array'});
+        const sheet = name => wb.Sheets[name];
+        const toJSON = ws => XLSX.utils.sheet_to_json(ws||{}, {defval:""});
+
+        const insurers = toJSON(sheet("Insurers"));
+        const channels = toJSON(sheet("Channels"));
+        const productsRaw = toJSON(sheet("Products"));
+        const rulesRaw = toJSON(sheet("BandingRules"));
+        const policiesRaw = toJSON(sheet("Policies"));
+        const schedulesRaw = toJSON(sheet("PolicySchedules"));
+
+        // products（直接用 insurerName 文字存）
+        const products = productsRaw.map(p=>({
+          id: p.id||uuid(),
+          name: p.name||"",
+          insurerName: p.insurerName||"",
+          defaultGRPct: +p.defaultGRPct||0,
+          note: p.note||""
+        }));
+
+        const bandingRules = rulesRaw.map(r=>({
+          id:r.id||uuid(),
+          uplineChannelName:r.uplineChannelName||"",
+          region:r.region||"",
+          productName:r.productName||"",
+          firstYearBandingPct:+r.firstYearBandingPct||0,
+          renewalBandingPct:+r.renewalBandingPct||0,
+          note:r.note||""
+        }));
+
+        // Policies：以 policyNo 為唯一鍵；若存在則覆蓋
+        const existing = {};
+        const policies = (policiesRaw||[]).map(p=>({
+          id: p.id||uuid(),
+          policyNo: p.policyNo||"",
+          currency: p.currency||"",
+          region: p.region||"",
+          insurerName: p.insurerName||"",
+          uplineChannelName: p.uplineChannelName||"",
+          downlineChannelName: p.downlineChannelName||"",
+          productName: p.productName||"",
+          clientName: p.clientName||"",
+          signDate: p.signDate||"",
+          notes: p.notes||"",
+          schedules: []
+        })).filter(p=>p.policyNo);
+        policies.forEach(p=> existing[(p.policyNo||'').toLowerCase()] = p);
+
+        (schedulesRaw||[]).forEach(s=>{
+          const pid = s.policyId;
+          // 更安全：以 policyNo 關聯
+          // 若要嚴格，可在 PolicySchedules 裡加 policyNo 欄位
+          const target = policies.find(p=>p.id===pid) || null;
+          if(target){
+            target.schedules.push({
+              id: s.scheduleId||uuid(),
+              yearNo:+s.yearNo||1,
+              mp:+s.mp||0,
+              tp:+s.tp||0,
+              grPct:+s.grPct||0,
+              useAutoBanding: (String(s.useAutoBanding).toLowerCase()!=='false'),
+              bandingPct: (s.bandingPct===''||s.bandingPct===null) ? null : +s.bandingPct,
+              downlineBandingPct: (s.downlineBandingPct===''||s.downlineBandingPct===null) ? null : +s.downlineBandingPct,
+              specialAdjustPct:+s.specialAdjustPct||0,
+              receiptFx:+s.receiptFx||0,
+              payoutFx:+s.payoutFx||0,
+              payoutCurrency:s.payoutCurrency||"",
+              snapshot: String(s.snapshot).toLowerCase()==='true',
+              snapAt: s.snapAt||""
+            });
+          }
+        });
+
+        const next = { insurers, channels, products, bandingRules, policies };
+        setStore(next); saveStore(next);
+        alert("Excel 匯入完成");
+      };
+      reader.readAsArrayBuffer(file);
+    }
+
+    // ===== App =====
+    function App(){
+      const [store,setStore] = useState({insurers:[], channels:[], products:[], bandingRules:[], policies:[]});
+      const [selectedId,setSelectedId] = useState(null);
+      const [q,setQ] = useState('');
+
+      useEffect(()=>{ setStore(loadStore()); },[]);
+
+      const filtered = useMemo(()=>{
+        const s=q.trim().toLowerCase();
+        const ps=(store.policies||[]);
+        if(!s) return ps;
+        return ps.filter(p=> (p.policyNo||'').toLowerCase().includes(s)
+          || (p.clientName||'').toLowerCase().includes(s)
+          || (p.insurerName||'').toLowerCase().includes(s)
+          || (p.uplineChannelName||'').toLowerCase().includes(s)
+          || (p.downlineChannelName||'').toLowerCase().includes(s)
+          || (p.productName||'').toLowerCase().includes(s)
+        );
+      },[store,q]);
+
+      const selected = useMemo(()=> (store.policies||[]).find(p=>p.id===selectedId) || filtered[0] || null, [store,selectedId,filtered]);
+
+      const addPolicy = () => {
+        const np = {
+          id:uuid(), policyNo:'', clientName:'', signDate:'',
+          currency:'HKD', region:'HK', insurerName:'', uplineChannelName:'', downlineChannelName:'',
+          productName:'', notes:'',
+          schedules:[{ id:uuid(), yearNo:1, mp:0, tp:0, grPct:85, useAutoBanding:true, bandingPct:null, downlineBandingPct:null, specialAdjustPct:0, receiptFx:1, payoutFx:1, payoutCurrency:'HKD', snapshot:false }]
+        };
+        const next={...store, policies:[np,...(store.policies||[])]}; setStore(next); saveStore(next); setSelectedId(np.id);
+      };
+      const savePolicy = (p) => {
+        // 在 PolicyCard 裡做了保存與覆蓋提示
+        const next={...store, policies: store.policies.map(x=>x.id===p.id? p : x)}; setStore(next); saveStore(next);
+      };
+      const deletePolicy = (id) => { if(!confirm('確定刪除此保單？')) return; const next={...store, policies: store.policies.filter(x=>x.id!==id)}; setStore(next); saveStore(next); setSelectedId(null); };
+
+      const exportJSON=()=>{ const blob=new Blob([JSON.stringify(store,null,2)],{type:'application/json'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download='commission-store.json'; a.click(); URL.revokeObjectURL(url); };
+      const importJSON=(e)=>{ const f=e.target.files?.[0]; if(!f) return; const fr=new FileReader(); fr.onload=()=>{ try{ const data=JSON.parse(String(fr.result||'{}')); setStore(data); saveStore(data); alert('JSON 匯入完成'); }catch(err){ alert('匯入失敗：'+err.message);} }; fr.readAsText(f); };
+      const importExcelHandler = (e)=>{ const f=e.target.files?.[0]; if(f) importExcel(f, setStore); };
+
+      return (
+        <div className="min-h-screen p-5 md:p-8">
+          <div className="max-w-7xl mx-auto flex flex-col gap-6">
+            <header className="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
+              <div className="flex-1">
+                <h1 className="text-2xl md:text-3xl font-bold">保單佣金管理台 · v6</h1>
+                <p className="text-gray-600 text-sm mt-1">MP/TP/EP + GR×Banding Refer Fee + 首/續年規則 + 上下線差額 + 匯率分離 + 快照 + Excel/JSON 匯入匯出</p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button onClick={addPolicy} className="px-4 py-2 rounded-2xl bg-black text-white text-sm shadow">+ 新增保單</button>
+                <button onClick={()=>exportExcel(store)} className="px-4 py-2 rounded-2xl bg-gray-900/5 text-sm">匯出 Excel</button>
+                <button onClick={exportExcelTemplate} className="px-4 py-2 rounded-2xl bg-gray-900/5 text-sm">下載 Excel 模板</button>
+                <label className="px-4 py-2 rounded-2xl bg-gray-900/5 text-sm cursor-pointer">匯入 Excel<input type="file" accept=".xlsx,.xls" className="hidden" onChange={importExcelHandler}/></label>
+                <button onClick={exportJSON} className="px-4 py-2 rounded-2xl bg-gray-900/5 text-sm">匯出 JSON</button>
+                <label className="px-4 py-2 rounded-2xl bg-gray-900/5 text-sm cursor-pointer">匯入 JSON<input type="file" accept="application/json" className="hidden" onChange={importJSON}/></label>
+              </div>
+            </header>
+
+            <section className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+              <aside className="xl:col-span-1 flex flex-col gap-4">
+                <InsurerPanel store={store} setStore={setStore}/>
+                <ChannelPanel store={store} setStore={setStore}/>
+                <ProductsPanel store={store} setStore={setStore}/>
+                <BandingPanel store={store} setStore={setStore}/>
+                <div>
+                  <label className="text-sm text-gray-600">快速查找（保單號/客戶/保司/上下線/產品）</label>
+                  <input value={q} onChange={e=>setQ(e.target.value)} placeholder="例如：G684788230 / AIA / GA / IUL" className="w-full border rounded-2xl px-3 py-2 mt-1 field" />
+                  <div className="mt-3 border rounded-2xl max-h-[30vh] overflow-auto bg-white">
+                    {filtered.map(p => (
+                      <button key={p.id} onClick={()=>setSelectedId(p.id)} className={`w-full text-left px-3 py-2 border-b last:border-b-0 hover:bg-gray-50 ${p.id===selectedId? 'bg-gray-50' : ''}`}>
+                        <div className="font-medium">{p.policyNo}</div>
+                        <div className="text-xs text-gray-500 flex gap-2">
+                          <span>{p.insurerName||'-'}</span>
+                          <span>{p.clientName||'-'}</span>
+                          <span>{p.signDate||''}</span>
+                          <span>{p.uplineChannelName||''}/{p.downlineChannelName||''}</span>
+                          <span>{p.productName||''}</span>
+                        </div>
+                      </button>
+                    ))}
+                    {filtered.length===0 && <div className="p-4 text-sm text-gray-500">未找到，請檢查保單號或新增保單。</div>}
+                  </div>
+                </div>
+              </aside>
+
+              <main className="xl:col-span-2">
+                {selected ? (
+                  <PolicyCard store={store} setStore={setStore} policy={selected} onSave={savePolicy} onDelete={deletePolicy} />
+                ) : (
+                  <div className="border rounded-2xl p-8 text-center text-gray-500 bg-white">請從左側列表選擇保單或新增保單。</div>
+                )}
+              </main>
+            </section>
+
+            <footer className="text-xs text-gray-500 text-center pt-2">
+              © 2025 Commission Desk — 上下線雙渠道、匯率分離、首/續年口徑。建議下一步：渠道對賬報表、匯率鎖定日/來源、批次導入校驗（必填檢查/範圍提示）。
+            </footer>
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App/>);
+  </script>
+</body>
+</html>
